@@ -14,6 +14,8 @@ from torch import nn
 def load_audio(path, sample_rate, segment_samples):
     audio, sr = sf.read(str(path), dtype="float32", always_2d=True)
     audio = audio.mean(axis=1)
+    if not np.isfinite(audio).all():
+        raise ValueError(f\"non-finite samples in {path}\")
     if sr != sample_rate:
         try:
             import librosa
@@ -32,6 +34,8 @@ class WaveDataset(torch.utils.data.Dataset):
         if not self.files:
             raise ValueError(f"No WAV files found under {root}")
         self.sr, self.length = sr, int(sr * seconds)
+        if self.length < 1:
+            raise ValueError(\"segment length must be at least one sample\")
     def __len__(self):
         return len(self.files)
     def __getitem__(self, index):
@@ -75,7 +79,7 @@ def train(args):
     device = torch.device("cuda" if torch.cuda.is_available() and not args.cpu else "cpu")
     dataset = WaveDataset(args.data, args.sr, args.seconds)
     loader = torch.utils.data.DataLoader(dataset, batch_size=args.batch_size, shuffle=True,
-                                         drop_last=True, num_workers=0)
+                                         drop_last=False, num_workers=0)
     g = Generator(segment_samples=int(args.sr * args.seconds)).to(device)
     d = Discriminator().to(device)
     opt_g = torch.optim.Adam(g.parameters(), lr=args.lr, betas=(0.5, 0.999))
