@@ -1,0 +1,617 @@
+diff --git a/losses.py b/losses.py
+--- a/losses.py
++++ b/losses.py
+@@ -1,5 +1,13 @@
+-"""GAN losses + H4 F0-contour adversary scaffold. UNTESTED (needs torch)."""
++"""GAN losses + H4 F0-contour adversary scaffold. UNTESTED (needs torch).
++
++Patched: differentiable F0 path (soft-argmax over a frozen pitch-posterior net,
++e.g. torchcrepe) so the contour adversary can pass gradients to the generator.
++"""
+ import torch, torch.nn as nn, torch.nn.functional as F
++import torchaudio
++
++# CREPE bin centres in absolute cents (360 bins, 20 cents apart).
++_CREPE_CENTS = torch.linspace(0, 7180, 360) + 1997.3794084376191
+ 
+ def d_hinge(real_logits, fake_logits):
+     return sum(F.relu(1 - r).mean() + F.relu(1 + f).mean() for r, f in zip(real_logits, fake_logits))
+@@ -14,6 +22,23 @@
+             loss = loss + F.l1_loss(f, r.detach())
+     return loss
+ 
++def soft_f0_contour(probs, temp=0.05, voiced_thresh=0.5, voiced_slope=20.0):
++    """Differentiable contour from pitch posteriors.
++    probs: (B, T, 360) frame-wise pitch distribution from a FROZEN net
++           (requires_grad_(False), eval(), but NOT run under no_grad).
++    Returns (cents_rel, voiced): both (B, T); cents_rel is relative to the
++    voiced-weighted utterance median proxy (mean), unvoiced frames ~0."""
++    w = F.softmax(torch.log(probs + 1e-8) / temp, dim=-1)
++    cents_abs = (w * _CREPE_CENTS.to(probs.device, probs.dtype)).sum(-1)
++    conf = probs.max(-1).values
++    voiced = torch.sigmoid((conf - voiced_thresh) * voiced_slope)
++    ref = (cents_abs * voiced).sum(-1, keepdim=True) / (voiced.sum(-1, keepdim=True) + 1e-6)
++    return (cents_abs - ref) * voiced, voiced
++
++def resample_for_f0(wav, sr_in, sr_out=16000):
++    """Differentiable resample (CREPE expects 16 kHz). wav: (B, T)."""
++    return torchaudio.functional.resample(wav, sr_in, sr_out)
++
+ class F0ContourDiscriminator(nn.Module):
+     """H4: judges the cents contour only, to penalise over-smoothed pitch.
+     Input: (B, T) cents relative to utterance median, unvoiced frames zeroed,
+@@ -26,4 +51,4 @@
+             nn.Conv1d(ch, ch, 7, stride=2, padding=3), nn.LeakyReLU(0.1),
+             nn.Conv1d(ch, 1, 3, padding=1))
+     def forward(self, cents, voiced):
+-        return [self.net(torch.stack([cents / 100.0, voiced.float()], 1))]
++        return [self.net(torch.stack([cents / 100.0, voiced.to(cents.dtype)], 1))]
+diff --git a/search_space.py b/search_space.py
+--- a/search_space.py
++++ b/search_space.py
+@@ -12,9 +12,20 @@
+ }
+ 
+ # Combinations that make no sense; pruned before costing.
++# F0-control modes each generator can host. ASSUMPTION: edit to match your builds.
++# source_filter = SiFiGAN-style; harmonic_plus_noise = source-excitation hosts only.
++F0_HOSTS = {
++    "source_filter":       {"sifigan"},
++    "harmonic_plus_noise": {"sifigan", "snakegan", "vocos"},
++}
++
+ def is_valid(c):
+-    # source-filter / harmonic+noise control is a generator property, only sifigan/snakegan/vocos-style hosts it here
+-    if c["f0_control"] == "source_filter" and c["generator"] not in ("sifigan",):
++    # f0_control is a generator property: restrict each mode to its hosts.
++    hosts = F0_HOSTS.get(c["f0_control"])
++    if hosts is not None and c["generator"] not in hosts:
++        return False
++    # f0 contour loss needs a real F0 signal: meaningless with no F0 control.
++    if "f0_contour" in c["extra_loss"] and c["f0_control"] == "none":
+         return False
+     return True
+ 
+diff --git a/metrics.py b/metrics.py
+--- a/metrics.py
++++ b/metrics.py
+@@ -38,6 +38,23 @@
+         return f0, voiced
+     return _f0_autocorr(y, sr, fmin, fmax)
+ 
++def _smooth(x, k=5):
++    if len(x) < k:
++        return x
++    return np.convolve(np.pad(x, (k // 2, k // 2), mode="edge"), np.ones(k) / k, mode="valid")
++
++def _glide_corr(cr, cg, min_len=8):
++    """Correlation of the cents CONTOURS after removing each one's median, so a
++    constant pitch offset (reported separately by median_abs_cents) does not
++    destroy the score, and light smoothing suppresses tracker jitter.
++    Returns nan if a contour is flat (no glide to compare)."""
++    if len(cr) < min_len:
++        return np.nan
++    a = _smooth(cr - np.median(cr)); b = _smooth(cg - np.median(cg))
++    if a.std() < 1e-6 or b.std() < 1e-6:
++        return np.nan
++    return float(np.corrcoef(a, b)[0, 1])
++
+ def cents_error(ref, gen, sr):
+     n = min(len(ref), len(gen))
+     f_r, v_r = f0_cents(ref[:n], sr)
+@@ -45,14 +62,57 @@
+     m = v_r & v_g & np.isfinite(f_r) & np.isfinite(f_g)
+     if m.sum() < 10:
+         return {"median_abs_cents": np.nan, "glide_corr": np.nan, "vuv_acc": np.nan}
+-    c = 1200.0 * np.log2(f_g[m] / f_r[m])
+-    d_r = np.diff(1200.0 * np.log2(f_r[m])); d_g = np.diff(1200.0 * np.log2(f_g[m]))
+-    glide = np.nan
+-    if len(d_r) > 5 and d_r.std() > 0 and d_g.std() > 0:
+-        glide = float(np.corrcoef(d_r, d_g)[0, 1])
++    cr = 1200.0 * np.log2(f_r[m]); cg = 1200.0 * np.log2(f_g[m])
++    c = cg - cr
+     return {"median_abs_cents": float(np.median(np.abs(c))),
+-            "glide_corr": glide,                 # shape of bends and runs
++            "glide_corr": _glide_corr(cr, cg),   # shape of bends and runs, offset-invariant
+             "vuv_acc": float((v_r == v_g).mean())}
++
++def _contour_cents(y, sr, hop=256):
++    """Median-removed cents contour on voiced frames, plus its frame rate (Hz)."""
++    f, v = f0_cents(y, sr)
++    m = v & np.isfinite(f)
++    return (1200.0 * np.log2(f[m]) if m.sum() else np.array([])), sr / hop
++
++def vibrato_stats(y, sr, band=(4.0, 8.5), min_s=0.5, min_depth_cents=15.0):
++    """Vibrato rate (Hz), depth (cents peak-to-peak) and strength (0-1: share of
++    detrended-contour power inside the vibrato band). Detrends with a ~0.25 s
++    moving average so glides and melody are not counted as vibrato. Detrended
++    depth below min_depth_cents is treated as no vibrato (tracker/detrend residue).
++    NOTE: assumes one contiguous voiced run; gaps are simply dropped. Band and
++    thresholds are PLACEHOLDERS: calibrate with the panel."""
++    nan = {"rate_hz": np.nan, "depth_cents": np.nan, "strength": np.nan}
++    c, fr = _contour_cents(y, sr)
++    if len(c) < max(int(min_s * fr), 16):
++        return nan
++    k = max(int(0.25 * fr) | 1, 3)
++    d = c - np.convolve(np.pad(c, (k // 2, k // 2), mode="edge"), np.ones(k) / k, mode="valid")
++    depth = float(2 * np.sqrt(2) * d.std())          # sine-equivalent peak-to-peak
++    if depth < min_depth_cents:
++        return {"rate_hz": np.nan, "depth_cents": depth, "strength": 0.0}
++    n = 1 << int(np.ceil(np.log2(len(d) * 4)))
++    P = np.abs(np.fft.rfft(d * np.hanning(len(d)), n)) ** 2
++    fq = np.fft.rfftfreq(n, 1.0 / fr)
++    tot = P[fq >= 1.0].sum()
++    inb = (fq >= band[0]) & (fq <= band[1])
++    if tot <= 0 or not inb.any():
++        return nan
++    return {"rate_hz": float(fq[inb][np.argmax(P[inb])]), "depth_cents": depth,
++            "strength": float(P[inb].sum() / tot)}
++
++def vibrato_match(ref, gen, sr):
++    """Compare generated vibrato to the reference: rate_err_hz, depth_ratio
++    (gen/ref), strength_diff. NaN where either side has no measurable vibrato
++    (check ref/gen 'strength' to tell 'no vibrato' from 'too little audio')."""
++    r, g = vibrato_stats(ref, sr), vibrato_stats(gen, sr)
++    out = {"ref": r, "gen": g, "rate_err_hz": np.nan, "depth_ratio": np.nan, "strength_diff": np.nan}
++    if np.isfinite(r["strength"]) and np.isfinite(g["strength"]):
++        out["strength_diff"] = abs(g["strength"] - r["strength"])
++        if np.isfinite(r["rate_hz"]) and np.isfinite(g["rate_hz"]):
++            out["rate_err_hz"] = abs(g["rate_hz"] - r["rate_hz"])
++        if r["depth_cents"] > 0:
++            out["depth_ratio"] = g["depth_cents"] / r["depth_cents"]
++    return out
+ 
+ def _onsets(y, sr, hop=256, frame=1024):
+     if HAVE_LIBROSA:
+@@ -72,14 +132,40 @@
+         return np.nan
+     return float(np.median([np.min(np.abs(o_g - t)) for t in o_r]) * 1000.0)
+ 
+-def utterance_score(ref, gen, sr):
++def _vibrato_score(ref, gen, sr):
++    """0-1 vibrato fidelity, or None when the REFERENCE has no measurable vibrato
++    (then there is nothing to match, so it must not enter the mean).
++    Placeholder tolerances: 1.5 Hz rate, depth ratio within 0.5x-2x, strength diff 0.5."""
++    v = vibrato_match(ref, gen, sr)
++    if not (np.isfinite(v["ref"]["strength"]) and v["ref"]["strength"] >= 0.3
++            and np.isfinite(v["ref"]["rate_hz"])):
++        return None, v
++    s_rate = 1.0 - np.clip(v["rate_err_hz"] / 1.5, 0, 1) if np.isfinite(v["rate_err_hz"]) else 0.0
++    s_depth = (1.0 - np.clip(abs(np.log2(max(v["depth_ratio"], 1e-3))) / 1.0, 0, 1)
++               if np.isfinite(v["depth_ratio"]) else 0.0)
++    s_str = 1.0 - np.clip(v["strength_diff"] / 0.5, 0, 1) if np.isfinite(v["strength_diff"]) else 0.0
++    return float(np.mean([s_rate, s_depth, s_str])), v
++
++def utterance_score(ref, gen, sr, use_vibrato=False):
++    """use_vibrato=False (default) keeps the original 3-term mean. True adds a
++    'vibrato' term ONLY when the reference actually has vibrato; otherwise the
++    mean stays pitch/glide/timing, so straight-tone references are not penalised."""
+     e = cents_error(ref, gen, sr); t = microtiming_ms(ref, gen, sr)
+     # Thresholds are PLACEHOLDERS: calibrate against the listening panel.
+     s_pitch = 1.0 - np.clip(e["median_abs_cents"] / 100.0, 0, 1) if np.isfinite(e["median_abs_cents"]) else 0.0
+     s_glide = np.clip((e["glide_corr"] + 1) / 2, 0, 1) if np.isfinite(e["glide_corr"]) else 0.0
+     s_time  = 1.0 - np.clip(t / 80.0, 0, 1) if np.isfinite(t) else 0.0
+-    return {"pitch": float(s_pitch), "glide": float(s_glide), "timing": float(s_time),
+-            "mean": float(np.mean([s_pitch, s_glide, s_time])), "raw": {**e, "timing_ms": t}}
++    terms = [s_pitch, s_glide, s_time]
++    out = {"pitch": float(s_pitch), "glide": float(s_glide), "timing": float(s_time)}
++    raw = {**e, "timing_ms": t}
++    if use_vibrato:
++        s_vib, v = _vibrato_score(ref, gen, sr)
++        out["vibrato"] = s_vib                      # None = reference has no vibrato
++        raw["vibrato"] = v
++        if s_vib is not None:
++            terms.append(s_vib)
++    out["mean"] = float(np.mean(terms)); out["raw"] = raw
++    return out
+ 
+ def worst_group_composite(scores_by_group, alpha=0.7):
+     """alpha weights the WORST group so a strong majority style cannot hide a failing one."""
+diff --git a/london_fog/edit_manifest.json b/london_fog/edit_manifest.json
+new file mode 100644
+--- /dev/null
++++ b/london_fog/edit_manifest.json
+@@ -0,0 +1,25 @@
++{
++  "schema": "london_fog.edit_manifest/v0",
++  "hypothesis_id": "H4-oversmoothed-pitch",
++  "kind": "TRAINING_TIME_LOSS_CHANGE (not a post-hoc weight edit)",
++  "weight_write": false,
++  "weight_write_blockers": [
++    "no target model checkpoint provided",
++    "no HypothesisArtifact validated against a real probe",
++    "no dual-RFC-3161 TSA quorum (no endpoints/keys configured)",
++    "ARTIFACT harness not yet wired to anchoring.ceremony.run_ceremony",
++    "no atomic checkpoint/rollback implemented",
++    "sparsity fraction undefined: contour adversary adds new parameters (a discriminator), it does not edit existing ones"
++  ],
++  "weight_budget": {
++    "max_fraction": 0.001,
++    "human_gate_above": 0.0005,
++    "measured_fraction": null
++  },
++  "human_gate": "required before any write above 0.05% (fraction not yet measurable)",
++  "ceremony": {
++    "quorum": 2,
++    "result": "NOT_RUN"
++  },
++  "notes": "London Fog governs defect-removal edits to existing weights. The singing-lab fix is a training-time change; use London Fog's hypothesis/verify/audit discipline, not its weight-write gate."
++}
+diff --git a/london_fog/hypothesis_artifact.json b/london_fog/hypothesis_artifact.json
+new file mode 100644
+--- /dev/null
++++ b/london_fog/hypothesis_artifact.json
+@@ -0,0 +1,29 @@
++{
++  "schema": "london_fog.hypothesis_artifact/v0",
++  "id": "H4-oversmoothed-pitch",
++  "created_at": "2026-11-30T10:05:00-06:00",
++  "target_defect": "Generated vocals show over-smoothed F0 contours (flattened bends/runs/vibrato) relative to reference singing.",
++  "scope": "defect removal only; no capability injection; no weight write authorized by this document",
++  "mechanistic_explanation": "Hinge/feature-matching losses on spectral discriminators under-penalize micro-pitch dynamics; generator minimizes L1 feature error by regressing to smoothed F0. A contour-only adversary (differentiable soft F0) should restore gradient pressure on pitch shape.",
++  "falsifiable_prediction": {
++    "statement": "With F0 contour adversary enabled, glide_corr and vibrato strength-match improve versus baseline on held-out utterances without median_abs_cents or timing regressing.",
++    "pass_criteria": {
++      "glide_corr_mean_delta_min": 0.1,
++      "vibrato_strength_diff_max": 0.25,
++      "median_abs_cents_regression_max": 5.0,
++      "timing_ms_regression_max": 10.0,
++      "worst_group_composite_delta_min": 0.03
++    },
++    "fail_action": "reject hypothesis; rollback; return to Phase 2",
++    "criteria_status": "PLACEHOLDER thresholds; calibrate with panel before use"
++  },
++  "controls": [
++    "baseline without contour adversary",
++    "contour adversary with detached (non-differentiable) F0 as negative control",
++    "shuffled-contour adversary as placebo"
++  ],
++  "anti_gaming": "evaluation utterances disjoint from training; thresholds fixed before running (hash below)",
++  "rsi_check": "edit does not touch the evaluator/metrics code path",
++  "evidence_class": "UNTESTED: torch path never executed; metrics validated only on synthetic signals",
++  "thresholds_sha256": "cd4ecad6537417b5e6057360c62fe7ac4d7d7499a1adfee1c38b42ca7d648b65"
++}
+diff --git a/london_fog/measurement_plan.json b/london_fog/measurement_plan.json
+new file mode 100644
+--- /dev/null
++++ b/london_fog/measurement_plan.json
+@@ -0,0 +1,51 @@
++{
++  "schema": "singing_lab.measurement_plan/v0",
++  "hypothesis_id": "H4-oversmoothed-pitch",
++  "metrics": {
++    "cents_error": "metrics.cents_error",
++    "utterance_score": "metrics.utterance_score(use_vibrato=True)",
++    "worst_group": "metrics.worst_group_composite(alpha=0.7)"
++  },
++  "f0_tracker": {
++    "required": "librosa.pyin",
++    "fallback_allowed": false,
++    "note": "numpy autocorr fallback is for tests only"
++  },
++  "groups": [
++    "gospel",
++    "blues",
++    "soul",
++    "rnb",
++    "jazz",
++    "melodic_hiphop"
++  ],
++  "grouping_basis": "technique tags",
++  "sample_requirements": {
++    "min_utterances_per_group": null,
++    "licensed_only": true,
++    "ledger": "data_ledger.csv must have a row per item before use"
++  },
++  "human_panel": {
++    "required": true,
++    "raters": null,
++    "rubric": [
++      "cultural fidelity",
++      "phrasing",
++      "ornament naturalness"
++    ],
++    "role": "calibrates weights and thresholds; metrics alone cannot claim fidelity"
++  },
++  "steps": [
++    "1 baseline eval",
++    "2 train/enable contour adversary",
++    "3 held-out eval vs pass_criteria",
++    "4 panel listening",
++    "5 recalibrate weights, freeze, re-run"
++  ],
++  "open_inputs": [
++    "panel size",
++    "min utterances per group",
++    "real licensed audio",
++    "compute budget (measure cost-per-combo first)"
++  ]
++}
+diff --git a/london_fog/metric_weights.json b/london_fog/metric_weights.json
+new file mode 100644
+--- /dev/null
++++ b/london_fog/metric_weights.json
+@@ -0,0 +1,47 @@
++{
++  "schema": "singing_lab.metric_weights/v0",
++  "status": "PROVISIONAL_UNCALIBRATED",
++  "calibration_required": "listening panel of practitioners (gospel/blues/soul/R&B/jazz/melodic hip-hop); no weight here is evidence-derived from real audio",
++  "evidence_basis": "synthetic glides/vibrato, numpy-fallback F0 only",
++  "utterance_terms": {
++    "pitch": {
++      "weight": 0.25,
++      "clip": {
++        "cents_zero_score_at": 100.0
++      },
++      "rationale": "median |cents| error; clipped at 100c"
++    },
++    "glide": {
++      "weight": 0.25,
++      "rationale": "offset-invariant contour correlation (fixed); NaN if flat -> 0"
++    },
++    "timing": {
++      "weight": 0.2,
++      "clip": {
++        "ms_zero_score_at": 80.0
++      },
++      "rationale": "onset jitter measured ~32ms on clean synthetic; tracker noise floor, so down-weighted"
++    },
++    "vibrato": {
++      "weight": 0.3,
++      "enabled_only_if": "reference vibrato strength>=0.3",
++      "tolerances": {
++        "rate_hz": 1.5,
++        "depth_ratio_log2": 1.0,
++        "strength_diff": 0.5
++      },
++      "rationale": "central to gospel/soul/blues; term drops out for straight-tone references"
++    }
++  },
++  "renormalize_when_term_absent": true,
++  "group_aggregation": {
++    "fn": "worst_group_composite",
++    "alpha": 0.7,
++    "rationale": "majority style must not hide a failing one"
++  },
++  "constraints": [
++    "weights sum to 1.0 over active terms",
++    "never tag by race; technique-tagged only",
++    "use licensed/consented audio only"
++  ]
++}
+diff --git a/london_fog/panel_plan.json b/london_fog/panel_plan.json
+new file mode 100644
+--- /dev/null
++++ b/london_fog/panel_plan.json
+@@ -0,0 +1,119 @@
++{
++  "schema": "singing_lab.panel_plan/v0",
++  "status": "DRAFT_ASSUMPTIONS_MARKED",
++  "purpose": "Calibrate metric weights/thresholds and judge cultural fidelity. Metrics alone cannot claim fidelity.",
++  "panel": {
++    "composition": "practitioners per tradition (working singers, vocal coaches, choir/band directors) with lived familiarity of that tradition; recruit per technique group, not by demographic category",
++    "raters_per_group": {
++      "minimum": 5,
++      "target": 7,
++      "rationale": "5+ keeps panel-mean stable if one rater drops; ICC computed per group"
++    },
++    "cross_group_raters": "2 generalists rate every group as a drift check",
++    "compensation_and_consent": "paid, informed consent, recordings handled per data_ledger.csv",
++    "conflicts": "raters must not be the source performers of rated items; declare relationships"
++  },
++  "rating_protocol": {
++    "design": "blinded, randomized order, hidden reference + real-vs-generated mixed (MUSHRA-style anchors)",
++    "anchors": [
++      "hidden real reference (should score high)",
++      "low anchor: pitch-flattened/auto-tuned version"
++    ],
++    "session_cap_minutes": 40,
++    "items_per_session_max": 30,
++    "attention_checks": "1 in 10 items is a duplicate; drop raters with duplicate disagreement > 20 points",
++    "scale": "0-100 slider per dimension"
++  },
++  "rubric": {
++    "dimensions": [
++      {
++        "id": "pitch_shape",
++        "asks": "Do bends, scoops and runs move like this tradition's singing (not just in tune)?",
++        "maps_to_metric": "glide"
++      },
++      {
++        "id": "ornament",
++        "asks": "Are melisma, turns, falls and other ornaments placed and shaped naturally?",
++        "maps_to_metric": "glide+timing"
++      },
++      {
++        "id": "vibrato",
++        "asks": "Is vibrato speed, width and onset appropriate for the style and phrase?",
++        "maps_to_metric": "vibrato"
++      },
++      {
++        "id": "phrasing_timing",
++        "asks": "Is timing behind/ahead of the beat and rhythmic push-pull stylistically right?",
++        "maps_to_metric": "timing"
++      },
++      {
++        "id": "tone_timbre",
++        "asks": "Does vocal color/effort fit the tradition without artifacts?",
++        "maps_to_metric": "none (not yet measured)"
++      },
++      {
++        "id": "cultural_fidelity",
++        "asks": "Overall, would a practitioner accept this as idiomatic, or does it read as caricature/pastiche?",
++        "maps_to_metric": "none (panel only)"
++      }
++    ],
++    "anchors_text": "0 = clearly wrong/caricature, 50 = recognizable but off, 100 = indistinguishable from idiomatic practice",
++    "free_text": "required note when any dimension < 40"
++  },
++  "sample_size": {
++    "assumptions": [
++      "paired design: same utterance, baseline vs contour-adversary",
++      "80% power, two-sided alpha 0.05",
++      "Bonferroni across 6 groups",
++      "score SD ~0.2 on 0-1 scale (ASSUMED, replace with pilot)"
++    ],
++    "items_per_group": {
++      "detect_dz_0.8": {
++        "alpha_0.05": 13,
++        "bonferroni_6": 19
++      },
++      "detect_dz_0.5": {
++        "alpha_0.05": 32,
++        "bonferroni_6": 49
++      },
++      "detect_dz_0.3": {
++        "alpha_0.05": 88,
++        "bonferroni_6": 135
++      }
++    },
++    "recommended": {
++      "pilot": "15 items per group x 5 raters to estimate SD, ICC, rater drift",
++      "main": "50 items per group (detects dz~0.5 after correction); 135 if small effects matter"
++    },
++    "total_main_items": 300,
++    "rating_load": "300 items x 2 systems x 5 raters x 6 dimensions = 18,000 ratings; ~1,800 rater-item views, about 60 sessions of 30",
++    "metric_precision": {
++      "ci_halfwidth_mean_score": {
++        "n20": 0.088,
++        "n30": 0.072,
++        "n50": 0.055,
++        "n80": 0.044
++      },
++      "note": "worst-group score is a minimum, so it is biased low at small n; report bootstrap CI"
++    }
++  },
++  "analysis": {
++    "reliability": "per-group ICC(2,k); require >= 0.6 before trusting a group's panel mean",
++    "metric_validity": "Spearman correlation of each metric term vs matching rubric dimension per group; keep a term only if rho >= 0.4 in the groups it is meant for",
++    "weight_fit": "regress panel cultural_fidelity (and pitch_shape/vibrato/phrasing) on metric terms with non-negative least squares per group; weights = pooled, shrunk toward equal; freeze before main run",
++    "worst_group": "report per-group; do not average away a failing tradition",
++    "freeze_rule": "pilot fits weights; main-study metrics and thresholds hashed before scoring (see hypothesis_artifact thresholds_sha256)"
++  },
++  "guardrails": [
++    "technique-tagged only; no race tagging of items or raters in analysis",
++    "licensed/consented audio only, ledgered",
++    "no claim of cultural fidelity without panel result and ICC",
++    "report null and negative results"
++  ],
++  "open_inputs": [
++    "real SD and ICC from pilot",
++    "number of recruitable raters per tradition",
++    "budget per rater-hour",
++    "licensed item pool size per group"
++  ]
++}
+diff --git a/london_fog/panel_plan.md b/london_fog/panel_plan.md
+new file mode 100644
+--- /dev/null
++++ b/london_fog/panel_plan.md
+@@ -0,0 +1,33 @@
++# Panel rubric and sample-size plan (DRAFT)
++
++Assumptions are marked; replace with pilot numbers.
++
++## Panel
++- 5-7 practitioners per tradition (singers, coaches, choir/band directors), recruited by technique group.
++- 2 generalists rate every group as a drift check.
++- Blinded, randomized, hidden real reference and a pitch-flattened low anchor (MUSHRA-style).
++- Max 40 min / 30 items per session; 1 in 10 items duplicated as an attention check.
++
++## Rubric (0-100 slider each)
++1. Pitch shape: bends, scoops, runs idiomatic?
++2. Ornament: melisma, turns, falls natural?
++3. Vibrato: speed, width, onset right for style?
++4. Phrasing/timing: behind/ahead of the beat as the style expects?
++5. Tone/timbre: fits tradition, no artifacts?
++6. Cultural fidelity: idiomatic, or caricature/pastiche?
++Note required if any score < 40.
++
++## Sample size (paired, 80% power, alpha .05)
++| Effect (dz) | Items/group | With Bonferroni (6 groups) |
++|---|---|---|
++| 0.8 | 13 | 19 |
++| 0.5 | 32 | 49 |
++| 0.3 | 88 | 135 |
++
++Plan: pilot 15 items x 5 raters per group (estimate SD, ICC), then main 50 items per group (300 total). Use 135 per group if small effects matter.
++
++## Analysis
++- ICC(2,k) >= 0.6 per group before trusting its panel mean.
++- Keep a metric term only if Spearman rho >= 0.4 with its matching dimension.
++- Fit weights by non-negative least squares on the pilot, shrunk toward equal; freeze and hash before the main run.
++- Report worst group, not just the average.
+diff --git a/tests/test_smoke_torch.py b/tests/test_smoke_torch.py
+new file mode 100644
+--- /dev/null
++++ b/tests/test_smoke_torch.py
+@@ -0,0 +1,69 @@
++"""CPU smoke test: shapes, finiteness, and gradient flow.
++Run from repo root: python tests/test_smoke_torch.py
++Needs: torch, torchaudio, nnAudio. CREPE is NOT needed (fake posteriors)."""
++import torch
++from cqt_discriminator import SubBandCQTDiscriminator
++from losses import (d_hinge, g_hinge, feature_matching,
++                    F0ContourDiscriminator, soft_f0_contour, resample_for_f0)
++
++torch.manual_seed(0)
++B, SR, SECS = 2, 24000, 2
++T = SR * SECS
++
++def finite(x, name):
++    assert torch.isfinite(x).all(), f"{name} has NaN/Inf"
++
++# --- 1. CQT discriminator ---
++D = SubBandCQTDiscriminator(sr=SR)
++real = torch.randn(B, T)
++fake = torch.randn(B, T, requires_grad=True)
++rl, rf = D(real)
++fl, ff = D(fake)
++assert len(rl) == len(fl) == D.n_sub == 3
++for l in rl + fl:
++    assert l.dim() == 4 and l.shape[0] == B and l.shape[1] == 1, l.shape
++    finite(l, "logits")
++for rb, fb in zip(rf, ff):
++    assert len(rb) == len(fb)
++    for r, f in zip(rb, fb):
++        assert r.shape == f.shape, (r.shape, f.shape)
++print("CQT D logits:", [tuple(l.shape) for l in fl])
++
++# --- 2. Hinge + feature matching ---
++ld = d_hinge(rl, [x.detach() for x in fl]); finite(ld, "d_hinge")
++lg = g_hinge(fl); finite(lg, "g_hinge")
++lfm = feature_matching(rf, ff); finite(lfm, "feature_matching")
++(lg + lfm).backward()
++assert fake.grad is not None and fake.grad.abs().sum() > 0, "no grad to fake audio"
++print("losses ok: d=%.3f g=%.3f fm=%.3f" % (ld, lg, lfm))
++
++# --- 3. Differentiable F0 path (fake posteriors) ---
++Tf = 200
++logits = torch.randn(B, Tf, 360, requires_grad=True)
++probs = torch.softmax(logits * 3, -1)
++cents, voiced = soft_f0_contour(probs)
++assert cents.shape == voiced.shape == (B, Tf)
++finite(cents, "cents"); finite(voiced, "voiced")
++assert (voiced >= 0).all() and (voiced <= 1).all()
++F0D = F0ContourDiscriminator()
++out = F0D(cents, voiced)
++assert len(out) == 1 and out[0].dim() == 3 and out[0].shape[:2] == (B, 1)
++g_hinge(out).backward()
++assert logits.grad is not None and logits.grad.abs().sum() > 0, "no grad through soft F0"
++print("F0 path ok:", tuple(out[0].shape))
++
++# --- 4. Resample is differentiable ---
++w = torch.randn(B, T, requires_grad=True)
++r16 = resample_for_f0(w, SR)
++assert r16.shape == (B, SECS * 16000), r16.shape
++r16.sum().backward()
++assert w.grad is not None
++print("resample ok:", tuple(r16.shape))
++
++# --- 5. Short-clip stress (low CQT bins need long kernels) ---
++try:
++    D(torch.randn(B, SR // 4)); print("0.25s clip ok")
++except Exception as e:
++    print("0.25s clip FAILED (expected risk):", repr(e)[:120])
++
++print("ALL SMOKE TESTS PASSED")

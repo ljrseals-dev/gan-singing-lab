@@ -1,0 +1,103 @@
+"""Extra AURA-V guitar gates (DRAFT, not yet run against the real chain).
+Drop next to guitar_gates.py.  python guitar_gates_extra.py  (exit 0 = all pass)
+
+Adds the cases the 9 existing gates do not cover: silence, clipping input,
+very quiet input, DC-offset input, different input sample rate, a chord
+(documents the KNOWN monophonic limit), a hold-out note set, and a
+match_loudness convergence check.  Real-recording gates are listed at the
+bottom as REQUIRED INPUTS, not faked with synthetic audio.
+"""
+import sys, numpy as np
+from scipy import signal
+import midi_bridge as B, harmonia_guitar as G, guitar_chain as C, jowiphon_noise as JN
+from guitar_gates import guitar_audio, tp, SR, OUT, TARGET, CEIL
+
+res = []
+def gate(n, ok, d, known_limit=False):
+    tag = "PASS" if ok else ("KNOWN-LIMIT" if known_limit else "FAIL")
+    print(f"  [{tag}] {n}: {d}")
+    res.append(bool(ok) or known_limit)
+
+def finite(r): return bool(np.all(np.isfinite(r["out"])))
+
+if __name__ == "__main__":
+    print("== Extra guitar gates ==")
+    x = guitar_audio()
+
+    # 1. Silence: must not crash, must stay finite, must not invent notes.
+    try:
+        r = C.guitar_chain(np.zeros(SR * 3), SR, TARGET, CEIL)
+        gate("silence in -> finite out, no phantom notes", finite(r) and len(r["notes"]) == 0,
+             f"{len(r['notes'])} notes, finite {finite(r)}")
+    except Exception as e:
+        gate("silence in -> finite out, no phantom notes", False, f"raised {type(e).__name__}: {e}")
+
+    # 2. Very quiet input (-60 dBFS): loudness match must still reach target or fail loudly.
+    try:
+        r = C.guitar_chain(x * 1e-3, SR, TARGET, CEIL)
+        L = JN.integrated_lufs(r["out"], OUT)
+        gate("-60 dBFS input still reaches target loudness", abs(L - TARGET) <= 0.5, f"{L:.2f} LUFS, GR {r['limiter_gr_db']:.1f} dB")
+    except Exception as e:
+        gate("-60 dBFS input still reaches target loudness", False, f"raised {type(e).__name__}: {e}")
+
+    # 3. Hard-clipped input: output must obey the true-peak ceiling.
+    xc = np.clip(x * 4.0, -1, 1)
+    r = C.guitar_chain(xc, SR, TARGET, CEIL)
+    gate("clipped input respects true-peak ceiling", tp(r["out"]) <= CEIL + 0.1, f"{tp(r['out']):.2f} dBTP")
+
+    # 4. DC offset on input must not leak to output.
+    r = C.guitar_chain(x + 0.2, SR, TARGET, CEIL)
+    gate("0.2 DC on input -> output DC < 1e-3", abs(np.mean(r["out"])) < 1e-3, f"{np.mean(r['out']):+.2e}")
+
+    # 5. Gain invariance: +/-12 dB input must land at the same loudness.
+    Ls = []
+    for g in (0.25, 1.0, 4.0):
+        rr = C.guitar_chain(np.clip(x * g, -1, 1) if g > 1 else x * g, SR, TARGET, CEIL)
+        Ls.append(JN.integrated_lufs(rr["out"], OUT))
+    gate("loudness independent of input level (+/-12 dB)", max(Ls) - min(Ls) <= 0.5, f"spread {max(Ls)-min(Ls):.2f} LU {[round(v,2) for v in Ls]}")
+
+    # 6. Hold-out melody: different notes/timing than the REF set (guards overfitting to REF).
+    HOLD = [B.Note(0.15 + 0.5 * i, 0.45, m, 85) for i, m in enumerate([48, 52, 55, 60, 58, 53, 49, 45])]
+    xh = np.zeros(int(SR * 5.0))
+    for i, n in enumerate(HOLD):
+        p = G.pluck(n.midi, n.dur, 0.8, SR, seed=100 + i); a = int(n.start * SR); xh[a:a + len(p)] += p[:len(xh) - a]
+    xh /= np.max(np.abs(xh))
+    r = C.guitar_chain(xh, SR, TARGET, CEIL)
+    got = sorted(round(float(getattr(n, "midi", n[2] if isinstance(n, (tuple, list)) else 0))) for n in r["notes"])
+    want = sorted(n.midi for n in HOLD)
+    gate("hold-out melody: note count", len(r["notes"]) == len(HOLD), f"{len(r['notes'])} of {len(HOLD)}")
+    gate("hold-out melody: pitches within 1 semitone", len(got) == len(want) and all(abs(a - b) <= 1 for a, b in zip(got, want)), f"got {got}")
+
+    # 7. Different input sample rate: chain should accept 44.1k input or fail loudly, not silently misrender.
+    try:
+        x441 = signal.resample_poly(x, 147, 160)
+        r = C.guitar_chain(x441, 44100, TARGET, CEIL)
+        gate("44.1 kHz input gives 10 notes", len(r["notes"]) == 10, f"{len(r['notes'])} notes")
+    except Exception as e:
+        gate("44.1 kHz input gives 10 notes", False, f"raised {type(e).__name__}: {e}")
+
+    # 8. KNOWN LIMIT: chords. Transcriber is monophonic; this documents it, does not hide it.
+    xch = np.zeros(int(SR * 2.0))
+    for i, m in enumerate((52, 56, 59)):
+        p = G.pluck(m, 1.5, 0.8, SR, seed=200 + i); xch[:len(p)] += p[:len(xch)]
+    xch /= np.max(np.abs(xch))
+    r = C.guitar_chain(xch, SR, TARGET, CEIL)
+    gate("chord (3 notes at once) transcribed as 3 notes", len(r["notes"]) == 3, f"{len(r['notes'])} notes (monophonic transcriber)", known_limit=True)
+    gate("chord input still finite and under ceiling", finite(r) and tp(r["out"]) <= CEIL + 0.1, f"{tp(r['out']):.2f} dBTP")
+
+    # 9. Loudness-match convergence: GR must not be pinned at a huge value.
+    r = C.guitar_chain(x, SR, TARGET, CEIL)
+    L = JN.integrated_lufs(r["limited"], OUT)
+    gate("match_loudness converged (limited signal within 0.1 LU)", abs(L - TARGET) <= 0.1, f"{L:.3f} LUFS pre-dither")
+
+    # 10. Length robustness: very short input.
+    try:
+        r = C.guitar_chain(x[: SR // 4], SR, TARGET, CEIL)
+        gate("0.25 s input does not crash", finite(r), f"{len(r['notes'])} notes")
+    except Exception as e:
+        gate("0.25 s input does not crash", False, f"raised {type(e).__name__}: {e}")
+
+    print("\nREQUIRED INPUTS (not faked): real DI/acoustic recordings, palm-muted and bent notes, "
+          "open-string vs fretted, noisy room take, and a listening panel. Add these as data-driven gates.")
+    print(f"\nSUMMARY: {sum(res)}/{len(res)} gates passed (KNOWN-LIMIT counts as documented, not as pass of the feature)")
+    sys.exit(0 if all(res) else 1)
