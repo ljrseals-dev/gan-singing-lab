@@ -43,21 +43,17 @@ class Generator(nn.Module):
     def __init__(self, z_dim=128, channels=64, segment_samples=16000):
         super().__init__()
         self.length = segment_samples
-        self.fc = nn.Linear(z_dim, channels * 16 * 4)
-        self.net = nn.Sequential(
-            nn.ConvTranspose1d(channels * 16, channels * 8, 4, 2, 1), nn.LeakyReLU(.2),
-            nn.ConvTranspose1d(channels * 8, channels * 4, 4, 2, 1), nn.LeakyReLU(.2),
-            nn.ConvTranspose1d(channels * 4, channels * 2, 4, 2, 1), nn.LeakyReLU(.2),
-            nn.ConvTranspose1d(channels * 2, channels, 4, 2, 1), nn.LeakyReLU(.2),
-            nn.ConvTranspose1d(channels, 1, 4, 2, 1), nn.Tanh(),
-        )
         self.channels = channels
+        self.fc = nn.Linear(z_dim, channels * 4 * 256)
+        self.net = nn.Sequential(
+            nn.Conv1d(channels * 4, channels * 2, 9, padding=4), nn.LeakyReLU(.2),
+            nn.Conv1d(channels * 2, channels, 9, padding=4), nn.LeakyReLU(.2),
+            nn.Conv1d(channels, 1, 7, padding=3), nn.Tanh(),
+        )
     def forward(self, z):
-        x = self.fc(z).view(z.shape[0], self.channels * 16, 4)
-        x = self.net(x)
-        if x.shape[-1] >= self.length:
-            return x[..., :self.length]
-        return nn.functional.pad(x, (0, self.length - x.shape[-1]))
+        x = self.fc(z).view(z.shape[0], self.channels * 4, 256)
+        x = nn.functional.interpolate(x, size=self.length, mode="linear", align_corners=False)
+        return self.net(x)
 
 
 class Discriminator(nn.Module):
