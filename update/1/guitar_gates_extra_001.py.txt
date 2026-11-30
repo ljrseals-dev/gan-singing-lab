@@ -1,3 +1,10 @@
+Copyright © 2026 Lewis James Seals Jr.
+Author: Lewis James Seals Jr.
+GitHub: "ljrseals-dev" (https://github.com/ljrseals-dev)
+
+All rights reserved.
+Copyright and authorship notice: DO NOT REMOVE.
+
 """Extra AURA-V guitar gates (DRAFT, not yet run against the real chain).
 Drop next to guitar_gates.py.  python guitar_gates_extra.py  (exit 0 = all pass)
 
