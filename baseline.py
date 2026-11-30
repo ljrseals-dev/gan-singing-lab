@@ -15,7 +15,7 @@ def load_audio(path, sample_rate, segment_samples):
     audio, sr = sf.read(str(path), dtype="float32", always_2d=True)
     audio = audio.mean(axis=1)
     if not np.isfinite(audio).all():
-        raise ValueError(f\"non-finite samples in {path}\")
+        raise ValueError(f"non-finite samples in {path}")
     if sr != sample_rate:
         try:
             import librosa
@@ -35,7 +35,7 @@ class WaveDataset(torch.utils.data.Dataset):
             raise ValueError(f"No WAV files found under {root}")
         self.sr, self.length = sr, int(sr * seconds)
         if self.length < 1:
-            raise ValueError(\"segment length must be at least one sample\")
+            raise ValueError("segment length must be at least one sample")
     def __len__(self):
         return len(self.files)
     def __getitem__(self, index):
@@ -120,8 +120,9 @@ def main():
     parser.add_argument("--checkpoint-every", type=int, default=1)
     parser.add_argument("--cpu", action="store_true")
     args = parser.parse_args()
-    if args.sr <= 0 or args.seconds <= 0 or args.epochs <= 0 or args.batch_size < 2:
-        parser.error("sr/seconds/epochs must be positive and batch-size >= 2")
+    if (args.sr <= 0 or args.seconds <= 0 or args.epochs <= 0 or args.batch_size < 1
+            or args.checkpoint_every < 1 or args.z_dim < 1):
+        parser.error("sr/seconds/epochs/z-dim/checkpoint-every must be positive and batch-size >= 1")
     train(args)
 
 
