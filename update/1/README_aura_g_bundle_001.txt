@@ -1,3 +1,10 @@
+Copyright © 2026 Lewis James Seals Jr.
+Author: Lewis James Seals Jr.
+GitHub: "ljrseals-dev" (https://github.com/ljrseals-dev)
+
+All rights reserved.
+Copyright and authorship notice: DO NOT REMOVE.
+
 Aura-G-Adapter update bundle (2026-11-30)
 
 NOT RUN against the real repo modules (jowiphon_noise, the_order_aura, la2a_py not loaded here).
